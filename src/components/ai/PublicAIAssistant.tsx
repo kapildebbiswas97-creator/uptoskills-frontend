@@ -1,0 +1,408 @@
+import React, { useState, useRef, useEffect } from 'react';
+import {
+  Bot,
+  X,
+  Send,
+  BookOpen,
+  AlertCircle,
+  ShieldCheck,
+  RotateCcw,
+  ExternalLink,
+  Cpu,
+  Copy,
+  Check,
+  Square,
+  RefreshCw
+} from 'lucide-react';
+import { aiProvider } from '../../services/aiProvider';
+import type { RagResponse, ConversationMessage } from '../../types';
+import { BrandLogo } from '../common/BrandLogo';
+import { SafeMarkdownRenderer } from './SafeMarkdownRenderer';
+import { sanitizeHttpUrl } from '../../services/runtimeConfig';
+
+interface Message {
+  id: string;
+  sender: 'user' | 'assistant';
+  text: string;
+  responseMeta?: RagResponse;
+  timestamp: string;
+  failedPrompt?: string;
+}
+
+export const PublicAIAssistant: React.FC<{ initiallyOpen?: boolean }> = ({ initiallyOpen = false }) => {
+  const [isOpen, setIsOpen] = useState(initiallyOpen);
+  const [input, setInput] = useState('');
+  const [messages, setMessages] = useState<Message[]>([
+    {
+      id: 'welcome',
+      sender: 'assistant',
+      text: "Hello! I am your UpToSkills AI Assistant.\n\nI can help you with:\n- **Technical concepts:** Python, AI/ML, Cloud, Web Development\n- **Career preparation:** Interview tips, ATS resume guidance, professional emails\n- **UpToSkills programs:** Virtual internships, Skill Leagues, and AI career tools\n\nHow can I help you today?",
+      timestamp: 'Just now'
+    }
+  ]);
+  const [isTyping, setIsTyping] = useState(false);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [providerStatus, setProviderStatus] = useState(() => aiProvider.getStatus());
+  const messagesEndRef = useRef<HTMLDivElement>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const launcherRef = useRef<HTMLButtonElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    let active = true;
+    void aiProvider.refreshStatus()
+      .then(status => { if (active) setProviderStatus(status); })
+      .catch(() => { /* Provider status is optional; local engine remains available. */ });
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setIsOpen(false);
+        launcherRef.current?.focus();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      active = false;
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [isOpen]);
+
+  useEffect(() => {
+    if (isOpen) {
+      messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    }
+  }, [messages, isOpen, isTyping]);
+
+  const handleReset = () => {
+    abortControllerRef.current?.abort();
+    setIsTyping(false);
+    setMessages([
+      {
+        id: `welcome-${Date.now()}`,
+        sender: 'assistant',
+        text: 'New conversation started! How can I assist you with your career, learning, or UpToSkills programs today?',
+        timestamp: 'Just now'
+      }
+    ]);
+    setInput('');
+  };
+
+  const handleStop = () => {
+    abortControllerRef.current?.abort();
+    abortControllerRef.current = null;
+    setIsTyping(false);
+  };
+
+  const handleCopyMessage = (id: string, text: string) => {
+    navigator.clipboard?.writeText(text);
+    setCopiedId(id);
+    setTimeout(() => setCopiedId(null), 1800);
+  };
+
+  const submitQuery = async (queryText: string) => {
+    const query = queryText.trim();
+    if (!query || isTyping) return;
+
+    const userMsg: Message = {
+      id: String(Date.now()),
+      sender: 'user',
+      text: query,
+      timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    };
+
+    const currentHistory: ConversationMessage[] = messages.map(m => ({
+      role: m.sender,
+      content: m.text
+    }));
+
+    setMessages(prev => [...prev, userMsg]);
+    setInput('');
+    setIsTyping(true);
+
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
+    try {
+      const { publicRagService } = await import('../../services/publicRagService');
+      const ragResult = await publicRagService.queryAsync(query, currentHistory, { signal: controller.signal });
+      const assistantMsg: Message = {
+        id: String(Date.now() + 1),
+        sender: 'assistant',
+        text: ragResult.answer,
+        responseMeta: ragResult,
+        timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+      };
+      setMessages(prev => [...prev, assistantMsg]);
+    } catch (err) {
+      if (controller.signal.aborted) {
+        setMessages(prev => [...prev, {
+          id: String(Date.now() + 1),
+          sender: 'assistant',
+          text: 'Generation stopped.',
+          failedPrompt: query,
+          timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+        }]);
+      } else {
+        try {
+          const { publicRagService } = await import('../../services/publicRagService');
+          const fallbackResult = publicRagService.query(query, currentHistory);
+          setMessages(prev => [...prev, {
+            id: String(Date.now() + 1),
+            sender: 'assistant',
+            text: fallbackResult.answer,
+            responseMeta: fallbackResult,
+            timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+          }]);
+        } catch {
+          setMessages(prev => [...prev, {
+            id: String(Date.now() + 1),
+            sender: 'assistant',
+            text: err instanceof Error ? err.message : 'The UpToSkills knowledge service could not be loaded. Please try again.',
+            failedPrompt: query,
+            timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+          }]);
+        }
+      }
+    } finally {
+      abortControllerRef.current = null;
+      setIsTyping(false);
+    }
+  };
+
+  const handleSend = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await submitQuery(input);
+  };
+
+  return (
+    <div className="fixed bottom-4 right-4 sm:bottom-6 sm:right-6 z-50">
+      {!isOpen && (
+        <button
+          ref={launcherRef}
+          type="button"
+          onClick={() => setIsOpen(true)}
+          aria-expanded={false}
+          className="flex items-center gap-2.5 px-4 py-3 rounded-full bg-gradient-to-r from-blue-600 via-indigo-600 to-purple-600 text-white font-bold shadow-2xl shadow-blue-900/40 hover:scale-105 active:scale-95 transition-all duration-200 border border-white/20 min-h-[44px]"
+          aria-label="Open UpToSkills AI Assistant"
+        >
+          <Bot className="w-5 h-5 text-white" aria-hidden="true" />
+          <span className="text-sm">AI Assistant</span>
+          <span className="w-2 h-2 rounded-full bg-emerald-400"></span>
+        </button>
+      )}
+
+      {isOpen && (
+        <div
+          role="dialog"
+          aria-label="UpToSkills AI Assistant"
+          className="w-[calc(100vw-1rem)] sm:w-[430px] max-w-[430px] h-[min(560px,calc(100dvh-5.5rem))] rounded-2xl bg-[#1f2937] border border-gray-700 shadow-2xl flex flex-col overflow-hidden"
+        >
+          <div className="bg-gradient-to-r from-gray-900 via-blue-950/60 to-gray-900 p-3.5 sm:p-4 border-b border-gray-700 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <BrandLogo className="w-[96px] shrink-0 rounded" />
+              <div className="min-w-0">
+                <div className="text-sm font-bold text-white flex items-center gap-1.5 truncate">
+                  <span className="truncate">UpToSkills AI</span>
+                  <span title="Grounded Verification Enabled" className="shrink-0"><ShieldCheck className="w-3.5 h-3.5 text-emerald-400" aria-hidden="true" /></span>
+                </div>
+                <div className="text-[10px] sm:text-[11px] text-gray-300 flex items-center gap-1 truncate">
+                  <Cpu className="w-3 h-3 text-blue-400 shrink-0" aria-hidden="true" />
+                  <span className="truncate">{providerStatus.providerName} · {providerStatus.model}</span>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                onClick={handleReset}
+                title="Start new conversation"
+                aria-label="Start new conversation"
+                className="p-2 rounded-lg text-gray-300 hover:text-white hover:bg-gray-800 transition-colors"
+              >
+                <RotateCcw className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setIsOpen(false)}
+                className="p-2 rounded-lg text-gray-300 hover:text-white hover:bg-gray-800 transition-colors"
+                aria-label="Close AI Assistant"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+          </div>
+
+          <div
+            role="log"
+            aria-live="polite"
+            aria-label="AI conversation messages"
+            className="flex-1 overflow-y-auto p-4 space-y-3.5 bg-[#111827]/80"
+          >
+            {messages.map(msg => (
+              <div
+                key={msg.id}
+                className={`flex flex-col ${msg.sender === 'user' ? 'items-end' : 'items-start'}`}
+              >
+                <div
+                  className={`max-w-[90%] rounded-2xl px-3.5 sm:px-4 py-2.5 text-xs sm:text-sm leading-relaxed ${
+                    msg.sender === 'user'
+                      ? 'bg-blue-600 text-white rounded-br-none shadow-md'
+                      : 'bg-[#1e293b] text-gray-200 border border-gray-700/80 rounded-bl-none shadow-md'
+                  }`}
+                >
+                  <SafeMarkdownRenderer content={msg.text} />
+
+                  {msg.sender === 'assistant' && msg.id !== 'welcome' && (
+                    <div className="mt-2 pt-1.5 border-t border-gray-700/50 flex flex-wrap items-center justify-between gap-2 text-[10px] text-gray-400">
+                      <div className="flex items-center gap-2">
+                        {msg.responseMeta?.model && <span>{msg.responseMeta.provider?.name || 'Local'} · {msg.responseMeta.model}</span>}
+                        {msg.responseMeta?.usage?.totalTokens && <span>· {msg.responseMeta.usage.totalTokens} tokens</span>}
+                      </div>
+                      <div className="flex items-center gap-2">
+                        {msg.failedPrompt && (
+                          <button
+                            type="button"
+                            onClick={() => void submitQuery(msg.failedPrompt!)}
+                            className="inline-flex items-center gap-1 text-orange-300 hover:text-orange-200"
+                          >
+                            <RefreshCw className="w-3 h-3" aria-hidden="true" />
+                            <span>Retry</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => handleCopyMessage(msg.id, msg.text)}
+                          aria-label="Copy response text"
+                          className="inline-flex items-center gap-1 text-gray-300 hover:text-white"
+                        >
+                          {copiedId === msg.id ? <Check className="w-3 h-3 text-emerald-400" aria-hidden="true" /> : <Copy className="w-3 h-3" aria-hidden="true" />}
+                          <span>{copiedId === msg.id ? 'Copied' : 'Copy'}</span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {msg.responseMeta && msg.responseMeta.citations.length > 0 && (
+                    <div className="mt-2.5 pt-2 border-t border-gray-700/80 space-y-1.5">
+                      <div className="text-[10px] font-bold text-emerald-400 flex items-center gap-1 uppercase tracking-wider">
+                        <BookOpen className="w-3 h-3" aria-hidden="true" />
+                        <span>Sources:</span>
+                      </div>
+                      {msg.responseMeta.citations.map((c, i) => {
+                        const safeHref = sanitizeHttpUrl(c.sourceUrl);
+                        return (
+                          <div key={i} className="text-[11px] text-gray-300 bg-gray-900/80 p-2 rounded-lg border border-gray-800 space-y-0.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-semibold text-gray-100 truncate">
+                                {c.title}{c.section ? ` · ${c.section}` : ''}
+                              </span>
+                              {safeHref && (
+                                <a
+                                  href={safeHref}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="text-blue-400 hover:underline flex items-center gap-0.5 shrink-0"
+                                >
+                                  <span>Verify</span>
+                                  <ExternalLink className="w-2.5 h-2.5" aria-hidden="true" />
+                                </a>
+                              )}
+                            </div>
+                            <p className="text-[10px] text-gray-400 line-clamp-2">{c.excerpt}</p>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {msg.responseMeta?.blocked && (
+                    <div className="mt-1.5 text-[11px] text-red-400 flex items-center gap-1 font-semibold">
+                      <AlertCircle className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Security Policy Enforced</span>
+                    </div>
+                  )}
+                </div>
+                <span className="text-[10px] text-gray-400 mt-1 px-1">{msg.timestamp}</span>
+              </div>
+            ))}
+
+            {isTyping && (
+              <div className="flex items-center gap-2 text-xs text-gray-300 italic bg-gray-800/80 p-2.5 rounded-xl w-48 border border-gray-700">
+                <span className="w-2 h-2 rounded-full bg-blue-400 animate-ping"></span>
+                <span>Thinking & analyzing...</span>
+              </div>
+            )}
+            <div ref={messagesEndRef} />
+          </div>
+
+          <div className="px-3 py-2 bg-gray-900/90 border-t border-gray-800 flex flex-wrap items-center gap-1.5 text-[11px]">
+            <button
+              type="button"
+              onClick={() => { setInput('How do I apply for internships?'); inputRef.current?.focus(); }}
+              className="px-2.5 py-1 rounded-full bg-gray-800 text-gray-200 hover:text-white border border-gray-700 whitespace-nowrap transition-colors"
+            >
+              Apply Internships
+            </button>
+            <button
+              type="button"
+              onClick={() => { setInput('Explain Machine Learning'); inputRef.current?.focus(); }}
+              className="px-2.5 py-1 rounded-full bg-gray-800 text-gray-200 hover:text-white border border-gray-700 whitespace-nowrap transition-colors"
+            >
+              Explain ML
+            </button>
+            <button
+              type="button"
+              onClick={() => { setInput('Learning roadmap for web development'); inputRef.current?.focus(); }}
+              className="px-2.5 py-1 rounded-full bg-gray-800 text-gray-200 hover:text-white border border-gray-700 whitespace-nowrap transition-colors"
+            >
+              Web Dev Roadmap
+            </button>
+            <button
+              type="button"
+              onClick={() => { setInput('How do I prepare for an interview?'); inputRef.current?.focus(); }}
+              className="px-2.5 py-1 rounded-full bg-gray-800 text-gray-200 hover:text-white border border-gray-700 whitespace-nowrap transition-colors"
+            >
+              Interview Prep
+            </button>
+          </div>
+
+          <form onSubmit={handleSend} className="p-3 bg-[#1f2937] border-t border-gray-700 flex items-center gap-2">
+            <label htmlFor="public-ai-input" className="sr-only">Ask the UpToSkills AI Assistant</label>
+            <input
+              id="public-ai-input"
+              ref={inputRef}
+              type="text"
+              maxLength={4000}
+              value={input}
+              onChange={e => setInput(e.target.value)}
+              disabled={isTyping}
+              placeholder="Ask anything (Python, AI, internships, resumes)..."
+              className="flex-1 min-w-0 px-3 py-2 rounded-xl bg-gray-900 border border-gray-700 text-xs sm:text-sm text-white placeholder-gray-500 focus:outline-none focus:border-blue-500 disabled:opacity-50"
+            />
+            {isTyping ? (
+              <button
+                type="button"
+                onClick={handleStop}
+                className="p-2 sm:p-2.5 rounded-xl bg-red-600 text-white hover:bg-red-500 transition-colors shrink-0 min-h-[40px] min-w-[40px] flex items-center justify-center"
+                aria-label="Stop response generation"
+              >
+                <Square className="w-4 h-4" />
+              </button>
+            ) : (
+              <button
+                type="submit"
+                disabled={!input.trim()}
+                className="p-2 sm:p-2.5 rounded-xl bg-blue-600 text-white hover:bg-blue-500 disabled:opacity-40 disabled:hover:bg-blue-600 transition-colors shrink-0 min-h-[40px] min-w-[40px] flex items-center justify-center"
+                aria-label="Send query"
+              >
+                <Send className="w-4 h-4" />
+              </button>
+            )}
+          </form>
+        </div>
+      )}
+    </div>
+  );
+};

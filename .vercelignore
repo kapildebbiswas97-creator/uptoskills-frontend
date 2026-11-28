@@ -1,0 +1,6 @@
+# Static frontend deployment: keep documentation and test-only material
+# out of the uploaded build. The source package still contains these files.
+docs
+src/test
+*.md
+!README.md
